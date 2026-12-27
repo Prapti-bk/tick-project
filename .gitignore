@@ -1,0 +1,14 @@
+# Compiled Java
+*.class
+*.jar
+classes/
+
+# Hadoop output
+ticks/out/
+
+# Vercel
+.vercel/
+
+# OS
+.DS_Store
+Thumbs.db
