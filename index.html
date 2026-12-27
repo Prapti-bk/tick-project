@@ -1,0 +1,162 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Tickloom: secondary sorting, visualised</title>
+<meta name="description" content="An interactive visualiser of Hadoop MapReduce secondary sorting on stock ticks. Step ticks through map, partition, sort and reduce, then read open, close, volume and VWAP for each stock.">
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;600&family=IBM+Plex+Sans+Condensed:wght@700&display=swap" rel="stylesheet">
+<style>
+:root{--bg:#eef2f6;--card:#fff;--ink:#0d1b2a;--mute:#51647a;--line:#cdd8e3;--up:#087f5b;--down:#c92a3f;--gold:#a86f00;color-scheme:light;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
+@media(prefers-color-scheme:dark){:root:not([data-theme=light]){--bg:#07131f;--card:#0e2032;--ink:#e6eef7;--mute:#8ea3ba;--line:#1d354d;--up:#2fd39a;--down:#ff6377;--gold:#ffbe3d;color-scheme:dark}}
+:root[data-theme=dark]{--bg:#07131f;--card:#0e2032;--ink:#e6eef7;--mute:#8ea3ba;--line:#1d354d;--up:#2fd39a;--down:#ff6377;--gold:#ffbe3d;color-scheme:dark}
+*{box-sizing:border-box}
+html{scroll-padding-top:env(safe-area-inset-top,0px)}
+body{margin:0;background:var(--bg) linear-gradient(var(--line) 1px,transparent 1px) 0 0/100% 48px;color:var(--ink);font:16px/1.5 'IBM Plex Sans',system-ui,sans-serif;font-variant-numeric:tabular-nums}
+#tape{display:flex;gap:32px;overflow-x:auto;white-space:nowrap;padding:8px 18px;background:var(--card);border-bottom:2px solid var(--gold);font-weight:600}
+main{max-width:980px;margin:auto;padding:28px 18px 60px}
+h1{font:700 clamp(2.4rem,8vw,4.2rem)/1 'IBM Plex Sans Condensed',sans-serif;margin:0 0 10px}
+h2{font-size:1.3rem;margin:34px 0 12px;border-bottom:1px solid var(--line)}
+p{max-width:64ch;color:var(--mute);margin:0 0 14px}
+nav{display:flex;flex-wrap:wrap;background:var(--card);border:1px solid var(--line)}
+button{font:600 .95rem 'IBM Plex Sans',system-ui,sans-serif;background:none;color:var(--ink);border:0;padding:10px 18px;cursor:pointer;transition:background .2s}
+nav button[aria-pressed=true]{background:var(--gold);color:var(--bg)}
+button:focus-visible,textarea:focus-visible{outline:3px solid var(--gold);outline-offset:2px}
+.solid{border:1px solid var(--gold);margin:8px 8px 0 0}
+#why{min-height:3em;margin:12px 0}
+#stage{position:relative;transition:height .7s}
+.lane{position:absolute;left:0;right:0;border-top:1px solid var(--line);padding-top:4px;color:var(--mute);font-weight:600}
+.t{position:absolute;left:0;top:0;width:104px;height:68px;padding:5px 9px;background:var(--card);border:1px solid var(--line);border-left:4px solid var(--c);font-size:.8rem;line-height:1.3;transition:transform .9s cubic-bezier(.45,0,.15,1);will-change:transform}
+.t b{display:block;font-size:.85rem}
+.res{display:grid;grid-template-columns:repeat(auto-fit,minmax(270px,1fr));gap:16px}
+.res article{background:var(--card);border:1px solid var(--line);border-top:4px solid var(--c);padding:14px}
+.res strong{font-size:2rem}.up{color:var(--up)}.down{color:var(--down)}
+svg{width:100%;height:120px;overflow:visible;margin:8px 0}
+dl{display:grid;grid-template-columns:auto 1fr;gap:2px 14px;margin:0}dt{color:var(--mute)}dd{margin:0;text-align:right}
+textarea{width:100%;min-height:170px;background:var(--card);color:var(--ink);border:1px solid var(--line);padding:12px;font:14px/1.5 ui-monospace,monospace}
+@media(prefers-reduced-motion:reduce){*{transition:none!important}}
+</style>
+</head>
+<body>
+<div id="tape" aria-label="Latest prices"></div>
+<main>
+<h1>Tickloom</h1>
+<p>A market tick processing desk. Follow each trade through Hadoop secondary sorting to its open, close and VWAP.</p>
+<nav id="steps" aria-label="Pipeline stage"></nav>
+<p id="why" aria-live="polite"></p>
+<button class="solid" id="play">Play all stages</button>
+<div id="stage"></div>
+<h2>What the reducers write</h2>
+<div class="res" id="res"></div>
+<h2>Your tick file</h2>
+<p>One trade per line: symbol, HH:mm:ss, price, volume, BUY or SELL.</p>
+<textarea id="csv" aria-label="Tick data"></textarea>
+<button class="solid" id="run">Run these ticks</button><button class="solid" id="more">Load more stocks</button>
+<p id="msg" role="status"></p>
+</main>
+<script>
+const SAMPLE=`TCS,10:02:00,3850,200,BUY
+INFY,10:03:00,1510,180,SELL
+TCS,10:00:00,3840,100,BUY
+INFY,10:01:00,1500,120,BUY
+TCS,10:01:00,3845,150,SELL`;
+const MORE=`
+RELIANCE,10:04:00,2912,90,BUY
+HDFCBANK,10:02:30,1642,300,SELL
+RELIANCE,10:00:30,2900,60,BUY
+HDFCBANK,10:00:10,1650,210,BUY
+RELIANCE,10:02:10,2921,140,SELL`;
+const STAGES=[
+['Arrive','Ticks sit in the file in arrival order. Time is all mixed up.'],
+['Map','Each input split (4 lines here) goes to a mapper, which builds the key (symbol, time).'],
+['Partition','hash(symbol) picks the reducer, so one stock never gets split across two.'],
+['Sort','Inside each reducer, sorted runs are merged with a min-heap: by symbol, then time.'],
+['Reduce','The grouping comparator looks only at the symbol, so each stock is one reduce call.']];
+const COLORS=['#e8a317','#c7364a','#10898c','#7a57b5','#3a7bd5','#5d8f36'],R=2;
+let ticks=[],step=0,timer;
+const $=id=>document.getElementById(id);
+
+// Same hash as Java String.hashCode, so reducer numbers match the cluster
+const hash=s=>[...s].reduce((h,c)=>(Math.imul(h,31)+c.charCodeAt(0))|0,0);
+const partition=s=>(hash(s)&0x7fffffff)%R;
+const compare=(a,b)=>(a.sym<b.sym?-1:a.sym>b.sym?1:0)||a.time-b.time||a.seq-b.seq;
+
+class MinHeap{
+  a=[];
+  constructor(cmp){this.cmp=cmp}
+  push(x){const a=this.a;let i=a.push(x)-1;while(i){const p=(i-1)>>1;if(this.cmp(a[i],a[p])>=0)break;[a[i],a[p]]=[a[p],a[i]];i=p}}
+  pop(){const a=this.a,top=a[0],last=a.pop();if(a.length){a[0]=last;let i=0;for(;;){let m=i;for(const c of[2*i+1,2*i+2])if(c<a.length&&this.cmp(a[c],a[m])<0)m=c;if(m===i)break;[a[i],a[m]]=[a[m],a[i]];i=m}}return top}
+}
+function merge(runs){
+  const h=new MinHeap((x,y)=>compare(x.run[x.i],y.run[y.i])),out=[];
+  runs.filter(r=>r.length).forEach(run=>h.push({run,i:0}));
+  while(h.a.length){const n=h.pop();out.push(n.run[n.i++]);if(n.i<n.run.length)h.push(n)}
+  return out;
+}
+const splits=()=>Array.from({length:Math.ceil(ticks.length/4)},(_,i)=>ticks.slice(i*4,i*4+4));
+const shuffled=r=>merge(splits().map(s=>s.filter(t=>partition(t.sym)===r).sort(compare)));
+const groupBySymbol=list=>list.reduce((m,t)=>m.set(t.sym,[...m.get(t.sym)||[],t]),new Map);
+const reducers=[...Array(R).keys()];
+
+function lanes(){
+  if(step===0)return[['Input file',ticks]];
+  if(step===1)return splits().map((s,i)=>['Mapper '+(i+1),s]);
+  if(step===2)return reducers.map(r=>['Reducer '+r,ticks.filter(t=>partition(t.sym)===r)]);
+  if(step===3)return reducers.map(r=>['Reducer '+r,shuffled(r)]);
+  return reducers.flatMap(r=>[...groupBySymbol(shuffled(r))].map(([s,v])=>[`Reducer ${r}: reduce(${s})`,v]));
+}
+function draw(){
+  const per=Math.max(1,Math.floor(($('stage').clientWidth+10)/114));
+  let y=0;document.querySelectorAll('.lane').forEach(e=>e.remove());
+  for(const[name,list]of lanes()){
+    const l=document.createElement('div');l.className='lane';l.textContent=name;l.style.top=y+'px';$('stage').append(l);y+=34;
+    list.forEach((t,i)=>{t.el.style.transitionDelay=Math.min(i*40,400)+'ms';t.el.style.transform=`translate(${i%per*114}px,${y+Math.floor(i/per)*76}px)`});
+    y+=Math.max(1,Math.ceil(list.length/per))*76+8;
+  }
+  $('stage').style.height=y+'px';
+  $('why').textContent=STAGES[step][1];
+  [...$('steps').children].forEach((b,i)=>b.setAttribute('aria-pressed',i===step));
+}
+const money=n=>'₹'+n.toLocaleString('en-IN',{maximumFractionDigits:2,minimumFractionDigits:2});
+function summarise(v){
+  const prices=v.map(t=>t.price),open=prices[0],close=prices.at(-1),volume=v.reduce((a,t)=>a+t.qty,0);
+  return{prices,open,close,volume,high:Math.max(...prices),low:Math.min(...prices),
+    vwap:v.reduce((a,t)=>a+t.price*t.qty,0)/volume,change:(close-open)/open*100};
+}
+const delta=c=>`<span class="${c<0?'down':'up'}">${c<0?'▼':'▲'} ${Math.abs(c).toFixed(2)}%</span>`;
+function chart(v,d){
+  const top=Math.max(...v.map(t=>t.qty)),w=300/v.length;
+  const pts=d.prices.map((p,i)=>[w*(i+.5),d.high>d.low?70-(p-d.low)/(d.high-d.low)*60:40]);
+  const bars=v.map((t,i)=>{const h=t.qty/top*35;return`<rect x="${w*i+w*.2}" y="${120-h}" width="${w*.6}" height="${h}" fill="var(--${i&&t.price<v[i-1].price?'down':'up'})" opacity=".45"/>`}).join('');
+  return`<svg viewBox="0 0 300 120" role="img" aria-label="${v[0].sym} price line and volume bars">${bars}<polyline points="${pts.join(' ')}" fill="none" stroke="var(--gold)" stroke-width="2.5"/>${pts.map(([x,y])=>`<circle cx="${x}" cy="${y}" r="3.5" fill="var(--gold)"/>`).join('')}</svg>`;
+}
+function results(){
+  const rows=[...groupBySymbol(reducers.flatMap(shuffled))].map(([sym,v])=>({sym,v,d:summarise(v)}));
+  $('tape').innerHTML=rows.map(({sym,d})=>`<span>${sym} ${money(d.close)} ${delta(d.change)}</span>`).join('');
+  $('res').innerHTML=rows.map(({sym,v,d})=>`<article style="--c:${v[0].color}"><h3 style="margin:0">${sym}</h3><strong>${money(d.close)}</strong> ${delta(d.change)}${chart(v,d)}
+<dl><dt>Open</dt><dd>${money(d.open)}</dd><dt>High</dt><dd>${money(d.high)}</dd><dt>Low</dt><dd>${money(d.low)}</dd><dt>Volume</dt><dd>${d.volume.toLocaleString('en-IN')}</dd><dt>VWAP</dt><dd>${money(d.vwap)}</dd></dl></article>`).join('');
+}
+function load(){
+  const good=[],bad=[],colors=new Map;
+  $('csv').value.split('\n').forEach((line,seq)=>{
+    if(!line.trim())return;
+    const[sym,tm,pr,q]=line.split(',').map(x=>x.trim()),m=/^([01]\d|2[0-3]):([0-5]\d)(?::([0-5]\d))?$/.exec(tm),price=+pr,qty=+q;
+    if(!/^[A-Z0-9&.\-]{1,12}$/.test(sym)||!m||!(price>0)||!Number.isInteger(qty)||qty<=0)return bad.push(seq+1);
+    colors.has(sym)||colors.set(sym,COLORS[colors.size%COLORS.length]);
+    good.push({sym,tm,price,qty,seq,time:m[1]*3600+m[2]*60+ +(m[3]||0),color:colors.get(sym)});
+  });
+  $('msg').textContent=bad.length?`Skipped line ${bad.join(', ')}. Check symbol, time, price and volume.`:'';
+  if(good.length>60){good.length=60;$('msg').textContent='Showing the first 60 ticks.'}
+  ticks=good;$('stage').innerHTML='';
+  ticks.forEach(t=>{t.el=document.createElement('div');t.el.className='t';t.el.style.setProperty('--c',t.color);t.el.innerHTML=`<b>${t.sym}</b>${t.tm}<br>₹${t.price} × ${t.qty}`;$('stage').append(t.el)});
+  step=0;draw();results();
+}
+STAGES.forEach(([n],i)=>{const b=document.createElement('button');b.textContent=n;b.onclick=()=>{clearInterval(timer);step=i;draw()};$('steps').append(b)});
+$('play').onclick=()=>{clearInterval(timer);step=0;draw();timer=setInterval(()=>{step++;draw();if(step===4)clearInterval(timer)},1800)};
+$('run').onclick=()=>{clearInterval(timer);load()};
+$('more').onclick=()=>{clearInterval(timer);$('csv').value=SAMPLE+MORE;load()};
+let frame;addEventListener('resize',()=>{cancelAnimationFrame(frame);frame=requestAnimationFrame(draw)});
+$('csv').value=SAMPLE;load();
+</script>
+</body>
+</html>
